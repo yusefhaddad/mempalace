@@ -318,6 +318,40 @@ class EmbeddinggemmaONNX:
             # must already be in place when it becomes visible.
             self._session = session
 
+    def _acquire(self):
+        """Load if needed and return local references to the loaded model.
+
+        YusefOS patch (2026-11-29): :meth:`unload` may drop the model from
+        another thread. Callers work on these local references, which keep
+        the session alive for the whole run even if it is unloaded meanwhile.
+        """
+        while True:
+            self._lazy_load()
+            with self._load_lock:
+                if self._session is not None:
+                    return self._session, self._tokenizer, self._np, self._output_idx
+
+    def unload(self) -> bool:
+        """Drop the loaded model so its memory can be returned to the OS.
+
+        YusefOS patch (2026-11-29): the MCP server keeps one embedder per
+        process for its whole life (~1.5 GB with embeddinggemma). Exiting the
+        idle process (``MEMPALACE_MCP_IDLE_HOURS``) makes Claude Code drop the
+        tools until a manual reconnect; unloading keeps the process (and the
+        session's tools) alive and the next call simply reloads the model.
+        Returns True when a loaded model was dropped.
+        """
+        with self._load_lock:
+            if self._session is None:
+                return False
+            self._session = None
+            self._tokenizer = None
+            self._output_idx = None
+        import gc
+
+        gc.collect()
+        return True
+
     def __call__(self, input: str | list[str] | None) -> list[list[float]]:  # noqa: A002 — ChromaDB EF protocol
         if isinstance(input, str):
             # A bare string would be iterated character by character below,
@@ -328,8 +362,7 @@ class EmbeddinggemmaONNX:
             # download. len() over truthiness so an array-like documents
             # sequence is not rejected by ambiguous-truth-value semantics.
             return []
-        self._lazy_load()
-        np = self._np
+        session, tokenizer, np, output_idx = self._acquire()
         embeddings: list[list[float]] = []
         # Tokenize and run per sub-batch, not over the whole input: padding
         # is to the longest sequence in the sub-batch, and the ONNX runtime
@@ -338,13 +371,11 @@ class EmbeddinggemmaONNX:
         for start in range(0, len(input), self._batch_size):
             chunk = input[start : start + self._batch_size]
             texts = [_EMBEDDINGGEMMA_PREFIX + t for t in chunk]
-            encs = self._tokenizer.encode_batch(texts)
+            encs = tokenizer.encode_batch(texts)
             input_ids = np.asarray([e.ids for e in encs], dtype=np.int64)
             attention_mask = np.asarray([e.attention_mask for e in encs], dtype=np.int64)
-            outputs = self._session.run(
-                None, {"input_ids": input_ids, "attention_mask": attention_mask}
-            )
-            sent_emb = outputs[self._output_idx][:, :_EMBEDDINGGEMMA_DIM]
+            outputs = session.run(None, {"input_ids": input_ids, "attention_mask": attention_mask})
+            sent_emb = outputs[output_idx][:, :_EMBEDDINGGEMMA_DIM]
             # L2-normalize so cosine similarity == dot product (matches what the
             # MTEB methodology assumes; ChromaDB's distance is configured for it).
             norms = np.linalg.norm(sent_emb, axis=1, keepdims=True) + 1e-12
@@ -358,6 +389,20 @@ class EmbeddinggemmaONNX:
     def embed_documents(self, input: list[str]) -> list[list[float]]:  # noqa: A002
         """Embed a batch of documents (ChromaDB EF protocol)."""
         return self(input)
+
+
+def unload_cached_embedders() -> int:
+    """Unload every cached embedder that supports it; returns how many dropped a model.
+
+    YusefOS patch (2026-11-29), used by the MCP idle-unload watchdog. The
+    cache entries stay in place, so the next call reloads lazily.
+    """
+    dropped = 0
+    for ef in list(_EF_CACHE.values()):
+        fn = getattr(ef, "unload", None)
+        if callable(fn) and fn():
+            dropped += 1
+    return dropped
 
 
 def get_embedding_function(device: Optional[str] = None, model: Optional[str] = None):

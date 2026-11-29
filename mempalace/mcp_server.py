@@ -4893,6 +4893,66 @@ def _start_idle_exit_watchdog() -> None:
     t.start()
 
 
+_MCP_UNLOAD_MINUTES_ENV = "MEMPALACE_MCP_UNLOAD_MINUTES"
+
+
+def _trim_working_set() -> None:
+    """Ask Windows to trim this process's working set after an unload (no-op elsewhere)."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        k32 = ctypes.windll.kernel32
+        k32.SetProcessWorkingSetSize(k32.GetCurrentProcess(), ctypes.c_size_t(-1), ctypes.c_size_t(-1))
+    except Exception:  # pragma: no cover - best effort
+        pass
+
+
+def _start_idle_unload_watchdog() -> None:
+    """YusefOS patch (2026-11-29): unload the embedder after an idle period.
+
+    When no request has been handled for ``MEMPALACE_MCP_UNLOAD_MINUTES``
+    (unset or 0 = disabled), drop the loaded embedding model so its memory
+    goes back to the OS, but KEEP the process alive. Unlike the idle exit
+    above, the client keeps its connection and tools; the next search pays
+    the model load again (a few seconds). Unloads once per idle stretch.
+    """
+    raw = os.environ.get(_MCP_UNLOAD_MINUTES_ENV, "").strip()
+    try:
+        minutes = float(raw) if raw else 0.0
+    except ValueError:
+        minutes = 0.0
+    if minutes <= 0:
+        return
+    timeout = minutes * 60
+    check_interval = min(60.0, timeout / 4)
+
+    def _watchdog() -> None:
+        unloaded_for = None  # the _last_request_time of the idle stretch already handled
+        while True:
+            time.sleep(check_interval)
+            last = _last_request_time
+            if last == unloaded_for or time.monotonic() - last < timeout:
+                continue
+            try:
+                from .embedding import unload_cached_embedders
+
+                dropped = unload_cached_embedders()
+                _trim_working_set()
+                logger.info(
+                    "MCP server idle for %.0f min; unloaded %d embedder(s), process stays alive.",
+                    (time.monotonic() - last) / 60,
+                    dropped,
+                )
+            except Exception as e:
+                logger.warning("idle unload failed: %s", e)
+            unloaded_for = last
+
+    t = threading.Thread(target=_watchdog, name="mcp-idle-unload", daemon=True)
+    t.start()
+
+
 def _json_rpc_parse_error(req_id=None):
     return {
         "jsonrpc": "2.0",
@@ -5217,6 +5277,8 @@ def _run_stdio_loop() -> None:
     # Idle auto-exit: release ChromaDB file handles from stale servers
     # that outlived their Claude Code session (#1552).
     _start_idle_exit_watchdog()
+    # YusefOS patch: unload the embedder when idle, without exiting.
+    _start_idle_unload_watchdog()
 
     while True:
         try:
@@ -5252,6 +5314,7 @@ def _run_http_loop() -> None:
     # soon as the process is alive.
     _refresh_vector_disabled_flag()
     _start_idle_exit_watchdog()
+    _start_idle_unload_watchdog()
 
     raw_warmup = os.environ.get("MEMPALACE_EAGER_WARMUP", "").strip().lower()
     if raw_warmup in _WARMUP_TRUTHY:
