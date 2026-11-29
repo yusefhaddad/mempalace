@@ -34,6 +34,7 @@ from __future__ import annotations
 import logging
 import os
 import threading
+import time
 from typing import Optional
 
 logger = logging.getLogger(__name__)
@@ -269,6 +270,9 @@ class EmbeddinggemmaONNX:
         with self._load_lock:
             if self._session is not None:
                 return
+            # YusefOS patch: time every (re)load, so the cost of a reload after
+            # an idle unload shows up in the server log.
+            started = time.monotonic()
             try:
                 import numpy as np
                 import onnxruntime as ort
@@ -317,6 +321,11 @@ class EmbeddinggemmaONNX:
             # non-None session as "fully loaded", so every other attribute
             # must already be in place when it becomes visible.
             self._session = session
+            logger.info(
+                "Embedding model %s loaded in %.1f s.",
+                _EMBEDDINGGEMMA_REPO,
+                time.monotonic() - started,
+            )
 
     def _acquire(self):
         """Load if needed and return local references to the loaded model.

@@ -4500,6 +4500,23 @@ def _decorate_mcp_tool_result(tool_name: str, result):
 
 
 def handle_request(request):
+    """Dispatch one JSON-RPC request and stamp the idle clock when it ends.
+
+    YusefOS patch (2026-11-29): the idle clock was only stamped when a request
+    started, so a long request (a cold model load, a big search) counted as
+    idle time while it ran and the idle-unload watchdog could fire right after
+    it. Stamping again on the way out (also on errors) makes every idle
+    stretch start when the last request finished.
+    """
+    global _last_request_time
+    try:
+        return _handle_request_impl(request)
+    finally:
+        if isinstance(request, dict):
+            _last_request_time = time.monotonic()
+
+
+def _handle_request_impl(request):
     global _last_request_time
     if not isinstance(request, dict):
         return {
@@ -4896,17 +4913,38 @@ def _start_idle_exit_watchdog() -> None:
 _MCP_UNLOAD_MINUTES_ENV = "MEMPALACE_MCP_UNLOAD_MINUTES"
 
 
-def _trim_working_set() -> None:
-    """Ask Windows to trim this process's working set after an unload (no-op elsewhere)."""
+def _trim_working_set() -> bool:
+    """Ask Windows to trim this process's working set after an unload.
+
+    No-op (returns False) elsewhere. Uses a private kernel32 handle with
+    declared argtypes/restype, so the 64-bit HANDLE and SIZE_T values are not
+    truncated and other ctypes users of ``windll.kernel32`` are not affected.
+    Returns True when Windows accepted the request; logs GetLastError if not.
+    """
     if sys.platform != "win32":
-        return
+        return False
     try:
         import ctypes
+        from ctypes import wintypes
 
-        k32 = ctypes.windll.kernel32
-        k32.SetProcessWorkingSetSize(k32.GetCurrentProcess(), ctypes.c_size_t(-1), ctypes.c_size_t(-1))
-    except Exception:  # pragma: no cover - best effort
-        pass
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        get_current_process = k32.GetCurrentProcess
+        get_current_process.argtypes = []
+        get_current_process.restype = wintypes.HANDLE
+        set_working_set = k32.SetProcessWorkingSetSize
+        set_working_set.argtypes = [wintypes.HANDLE, ctypes.c_size_t, ctypes.c_size_t]
+        set_working_set.restype = wintypes.BOOL
+        # (SIZE_T)-1 for both limits = "remove as many pages as possible".
+        unlimited = ctypes.c_size_t(-1).value
+        if set_working_set(get_current_process(), unlimited, unlimited):
+            return True
+        logger.warning(
+            "SetProcessWorkingSetSize failed after idle unload (GetLastError=%d).",
+            ctypes.get_last_error(),
+        )
+    except Exception as e:  # pragma: no cover - best effort
+        logger.warning("working-set trim after idle unload failed: %s", e)
+    return False
 
 
 def _start_idle_unload_watchdog() -> None:
@@ -4939,14 +4977,28 @@ def _start_idle_unload_watchdog() -> None:
                 from .embedding import unload_cached_embedders
 
                 dropped = unload_cached_embedders()
-                _trim_working_set()
+                trimmed = _trim_working_set() if dropped else False
                 logger.info(
-                    "MCP server idle for %.0f min; unloaded %d embedder(s), process stays alive.",
+                    "MCP server idle for %.0f min; unloaded %d embedder(s), "
+                    "working set trimmed: %s, process stays alive.",
                     (time.monotonic() - last) / 60,
                     dropped,
+                    trimmed,
                 )
+                if dropped == 0:
+                    model = getattr(_config, "embedding_model", None)
+                    if model != "embeddinggemma":
+                        logger.warning(
+                            "%s is set but the configured embedding model (%r) has no "
+                            "unload support; only embeddinggemma is unloaded, so no "
+                            "memory was freed.",
+                            _MCP_UNLOAD_MINUTES_ENV,
+                            model,
+                        )
             except Exception as e:
+                # Not marked as handled: the next check retries this idle stretch.
                 logger.warning("idle unload failed: %s", e)
+                continue
             unloaded_for = last
 
     t = threading.Thread(target=_watchdog, name="mcp-idle-unload", daemon=True)
