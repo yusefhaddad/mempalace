@@ -185,3 +185,117 @@ def test_nul_does_not_damage_the_word_index(tmp_path, write):
         assert conn.execute("PRAGMA quick_check").fetchall() == [("ok",)]
     finally:
         conn.close()
+
+
+# --- fusion search ----------------------------------------------------------
+
+
+def test_words_ignore_accents_and_filler():
+    from mempalace.fusion import content_words, fold
+
+    assert fold("¿Cuánto COSTÓ el Año?") == "¿cuanto costo el año?"
+    assert content_words("¿cuánto costó la campaña de la campaña?") == ["costo", "campaña"]
+    assert content_words("¿qué es eso?") == ["que", "es", "eso"]  # nothing else to look for
+
+
+def test_fuse_rewards_agreement():
+    from mempalace.fusion import fuse
+
+    assert fuse(["a", "b", "c"], ["d", "b"])[0] == "b"
+    assert fuse([], ["x"]) == ["x"]
+
+
+@pytest.fixture
+def small_palace(tmp_path):
+    from mempalace.backends.chroma import ChromaBackend
+
+    path = str(tmp_path / "palace")
+    col = ChromaBackend().get_collection(path, "mempalace_drawers", create=True)
+    docs = {
+        "torres.md": "La aeroponía lleva nueve torres de chile en la costa",
+        "logo.md": "El logo elegido para los bikinis fue el número tres",
+        "otro.md": "Nada que ver con lo demás, solo relleno",
+    }
+    col.add(
+        ids=list(docs),
+        documents=list(docs.values()),
+        metadatas=[
+            {"wing": "w1" if f != "logo.md" else "w2", "source_file": f"/c/{f}", "chunk_index": 0}
+            for f in docs
+        ],
+        embeddings=[[1.0, 0.0] + [0.0] * 382, [0.0, 1.0] + [0.0] * 382, [0.7, 0.7] + [0.0] * 382],
+    )
+    return path
+
+
+def test_rank_by_words_finds_unaccented_and_filters(small_palace):
+    from mempalace.fusion import rank_by_words
+
+    def rank(q, **filters):
+        return rank_by_words(small_palace, "mempalace_drawers", q, filters)
+
+    assert rank("cuantas torres de aeroponia") == ["torres.md"]
+    assert rank("torres", wing="w2") == []
+    assert rank("logo", wing="w2", room=None) == ["logo.md"]
+    assert rank("palabrainexistente") == []
+    assert rank_by_words(small_palace, "otra_coleccion", "torres", {}) == []
+
+
+def _search(palace, monkeypatch, vector, query, **kw):
+    from mempalace import searcher
+
+    real = searcher._open_search_collection
+
+    def opened(*a, **k):
+        col, err = real(*a, **k)
+        stock = col.query
+
+        def query_by_vector(*, query_texts, **rest):
+            return stock(query_embeddings=[vector + [0.0] * 382], **rest)
+
+        col.query = query_by_vector
+        return col, err
+
+    monkeypatch.setattr(searcher, "_open_search_collection", opened)
+    return searcher.search_memories(query, palace, candidate_strategy="fusion", **kw)
+
+
+def test_fusion_brings_what_only_the_words_know(small_palace, monkeypatch):
+    # By meaning the query sits on "logo.md"; only its words point to "torres.md".
+    out = _search(small_palace, monkeypatch, [0.0, 1.0], "torres", max_distance=0.5)
+    by_file = {h["source_file"]: h for h in out["results"]}
+    assert by_file["torres.md"]["matched_via"] == "words"
+    assert by_file["torres.md"]["similarity"] is None
+    assert by_file["logo.md"]["matched_via"] == "meaning"
+    assert not any(k.startswith("_") for h in out["results"] for k in h)
+
+
+def test_fusion_respects_the_wing_filter(small_palace, monkeypatch):
+    out = _search(small_palace, monkeypatch, [1.0, 0.0], "torres logo", wing="w2")
+    assert [h["source_file"] for h in out["results"]] == ["logo.md"]
+
+
+def test_only_the_first_hits_get_neighbors():
+    from mempalace.searcher import _expand_and_fold_hits
+
+    hits = _expand_and_fold_hits(
+        [_hit("a.md", 2), _hit("a.md", 7)], _Col({"a.md": CHUNKS}), "trozo", 5, expand_top=1
+    )
+    assert [h["text"] for h in hits] == ["trozo 1\n\ntrozo 2\n\ntrozo 3", "trozo 7"]
+
+
+@pytest.mark.parametrize("env,expected", [(None, "vector"), ("", "vector"), ("fusion", "fusion")])
+def test_mcp_search_takes_the_strategy_from_the_environment(monkeypatch, env, expected):
+    from mempalace import mcp_server
+
+    seen = {}
+    if env is None:
+        monkeypatch.delenv("MEMPALACE_SEARCH_STRATEGY", raising=False)
+    else:
+        monkeypatch.setenv("MEMPALACE_SEARCH_STRATEGY", env)
+    monkeypatch.setattr(mcp_server, "_refresh_vector_disabled_flag", lambda: None)
+    monkeypatch.setattr(
+        mcp_server, "search_memories", lambda *a, **k: seen.update(k) or {"results": []}
+    )
+    mcp_server.tool_search("hola")
+    assert seen["candidate_strategy"] == expected

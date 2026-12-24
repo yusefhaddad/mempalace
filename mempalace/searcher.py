@@ -331,7 +331,9 @@ def _keyword_best_position(chunks: list, query: str) -> int:
     return best_pos
 
 
-def _expand_and_fold_hits(scored: list, drawers_col, query: str, n_results: int) -> list:
+def _expand_and_fold_hits(
+    scored: list, drawers_col, query: str, n_results: int, expand_top: int = None
+) -> list:
     """Pick the first ``n_results`` hits of ``scored`` that show something new.
 
     YusefOS patch (2026-12-23). A closet-boosted hit is expanded with its
@@ -345,6 +347,9 @@ def _expand_and_fold_hits(scored: list, drawers_col, query: str, n_results: int)
     * a hit whose chunk is already shown by a better hit is folded, a neighbor
       already shown is not repeated, and a hit with identical text is folded too;
     * the freed places go to the next candidates in ``scored``.
+
+    ``expand_top`` limits the neighbors to the first hits; the rest show only
+    the chunk that matched. ``None`` expands them all.
     """
     hits: list = []
     chunks_by_source: dict = {}
@@ -367,9 +372,10 @@ def _expand_and_fold_hits(scored: list, drawers_col, query: str, n_results: int)
                     center = _keyword_best_position(chunks, query)
                 if center in shown:
                     continue
+                radius = 1 if expand_top is None or len(hits) < expand_top else 0
                 window = [
                     pos
-                    for pos in range(max(0, center - 1), min(len(chunks), center + 2))
+                    for pos in range(max(0, center - radius), min(len(chunks), center + radius + 1))
                     if pos not in shown
                 ]
                 expanded = "\n\n".join(chunks[pos][1] for pos in window)
@@ -929,6 +935,7 @@ def _merge_bm25_union_candidates(
 _CANDIDATE_MERGERS = {
     "vector": None,  # default no-op
     "union": _merge_bm25_union_candidates,
+    "fusion": None,  # handled on its own path, see _fusion_search
 }
 
 
@@ -1140,6 +1147,101 @@ def _query_drawers_with_filter_fallback(
         return {"documents": [fdocs], "metadatas": [fmetas], "distances": [fdists]}
 
 
+# On those 20 questions, neighbors on the first 3 hits answered as many as on all
+# 5 (17) with 26 % less text; on the first 2, one answer was lost.
+FUSION_EXPAND_TOP = 3
+
+
+def _fusion_search(
+    *,
+    drawers_col,
+    query: str,
+    palace_path: str,
+    collection_name: str,
+    wing: str,
+    room: str,
+    source_file: str,
+    n_results: int,
+    max_distance: float,
+    metric: str,
+) -> dict:
+    """``candidate_strategy="fusion"``: see :mod:`mempalace.fusion`.
+
+    ``max_distance`` only filters the list by meaning. A hit found by its words
+    has no distance to compare and is kept.
+    """
+    from .fusion import DEPTH, fuse, rank_by_words
+
+    filters = {"wing": wing, "room": room, "source_file": source_file}
+    depth = max(DEPTH, n_results * 3)
+    dkwargs = {"query_texts": [query], "n_results": depth, "include": ["distances"]}
+    where = build_where_filter(wing, room, source_file)
+    if where:
+        dkwargs["where"] = where
+    try:
+        by_meaning = _query_drawers_with_filter_fallback(
+            drawers_col, dkwargs, query, depth, wing, room, source_file
+        )
+    except Exception as e:
+        return {"error": f"Search error: {e}"}
+    distances = {
+        drawer_id: dist
+        for drawer_id, dist in zip(
+            _first_or_empty(by_meaning, "ids"), _first_or_empty(by_meaning, "distances")
+        )
+        if max_distance <= 0.0 or dist <= max_distance
+    }
+    if collection_name is None:
+        from .config import get_configured_collection_name
+
+        collection_name = get_configured_collection_name()
+    by_words = rank_by_words(palace_path, collection_name, query, filters, depth)
+    fused = fuse(list(distances), by_words)
+
+    rows = {}
+    if fused:
+        got = drawers_col.get(ids=fused, include=["documents", "metadatas"])
+        rows = {i: (d or "", m or {}) for i, d, m in zip(got.ids, got.documents, got.metadatas)}
+    word_ids = set(by_words)
+    scored = []
+    for drawer_id in fused:
+        if drawer_id not in rows:
+            continue
+        doc, meta = rows[drawer_id]
+        source = meta.get("source_file", "") or ""
+        dist = distances.get(drawer_id)
+        via = "words" if dist is None else "meaning+words" if drawer_id in word_ids else "meaning"
+        scored.append(
+            {
+                "text": doc,
+                "wing": meta.get("wing", "unknown"),
+                "room": meta.get("room", "unknown"),
+                "source_file": Path(source).name if source else "?",
+                "source_path": source,
+                "created_at": meta.get("filed_at", "unknown"),
+                "authored_at": meta.get("authored_at", meta.get("filed_at", "unknown")),
+                "similarity": None
+                if dist is None
+                else round(_distance_to_similarity(dist, metric), 3),
+                "distance": None if dist is None else round(dist, 4),
+                "matched_via": via,
+                "_source_file_full": source,
+                "_chunk_index": meta.get("chunk_index"),
+                "_parent_drawer_id": meta.get("parent_drawer_id"),
+            }
+        )
+    hits = _expand_and_fold_hits(scored, drawers_col, query, n_results, FUSION_EXPAND_TOP)
+    for h in hits:
+        for key in ("_source_file_full", "_chunk_index", "_parent_drawer_id"):
+            h.pop(key, None)
+    return {
+        "query": query,
+        "filters": filters,
+        "total_before_filter": len(fused),
+        "results": hits,
+    }
+
+
 def search_memories(
     query: str,
     palace_path: str,
@@ -1188,6 +1290,8 @@ def search_memories(
               When ``max_distance > 0.0`` is also set, BM25-only candidates
               are skipped — they have no vector distance and would silently
               violate the requested distance threshold.
+            * ``"fusion"`` — rank by meaning and by words separately and fuse
+              the two lists by rank. See :mod:`mempalace.fusion`.
     """
     # Validate the strategy eagerly so invalid values fail the same way
     # regardless of whether the call routes through the vector path or
@@ -1210,6 +1314,19 @@ def search_memories(
         return open_error
 
     metric = _metric_for_collection(drawers_col)
+    if candidate_strategy == "fusion":
+        return _fusion_search(
+            drawers_col=drawers_col,
+            query=query,
+            palace_path=palace_path,
+            collection_name=collection_name,
+            wing=wing,
+            room=room,
+            source_file=source_file,
+            n_results=n_results,
+            max_distance=max_distance,
+            metric=metric,
+        )
     where = build_where_filter(wing, room, source_file)
 
     # Hybrid retrieval: always query drawers directly (the floor), then use

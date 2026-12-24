@@ -1940,6 +1940,8 @@ def tool_search(
     # here would defeat the fallback — it constructs a PersistentClient
     # which can segfault on segment load in the #1222 failure mode.
     _refresh_vector_disabled_flag()
+    # YusefOS patch (2026-12-24): "vector" (stock), "union" or "fusion".
+    strategy = os.environ.get("MEMPALACE_SEARCH_STRATEGY", "").strip() or "vector"
     result = search_memories(
         sanitized["clean_query"],
         palace_path=_config.palace_path,
@@ -1950,6 +1952,7 @@ def tool_search(
         max_distance=dist,
         vector_disabled=_vector_disabled,
         collection_name=_config.collection_name,
+        candidate_strategy=strategy,
     )
     if _is_transient_index_error(result):
         # Post-bulk-write HNSW flush window (#1315): drop caches, give
@@ -1968,6 +1971,7 @@ def tool_search(
             max_distance=dist,
             vector_disabled=_vector_disabled,
             collection_name=_config.collection_name,
+            candidate_strategy=strategy,
         )
         if not _is_transient_index_error(result):
             result["index_recovered"] = True
