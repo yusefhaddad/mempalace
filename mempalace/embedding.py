@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 import threading
 import time
 from typing import Optional
@@ -129,6 +130,22 @@ def _intra_op_session_options(intra_op_num_threads: int):
 
     so = ort.SessionOptions()
     so.intra_op_num_threads = intra_op_num_threads
+    return so
+
+
+def _embeddinggemma_session_options(intra_op_num_threads: int):
+    """Session options for embeddinggemma: CPU memory arena off, optional thread cap.
+
+    YusefOS patch (2026-12-23), same idea as upstream #3085: ORT's arena grows to
+    the largest batch ever embedded and never shrinks, so one big batch would pin
+    that peak for the life of the session.
+    """
+    so = _intra_op_session_options(intra_op_num_threads)
+    if so is None:
+        import onnxruntime as ort
+
+        so = ort.SessionOptions()
+    so.enable_cpu_mem_arena = False
     return so
 
 
@@ -301,7 +318,7 @@ class EmbeddinggemmaONNX:
 
             session = ort.InferenceSession(
                 model_path,
-                sess_options=_intra_op_session_options(self._intra_op_num_threads),
+                sess_options=_embeddinggemma_session_options(self._intra_op_num_threads),
                 providers=self._providers,
             )
             out_names = [o.name for o in session.get_outputs()]
@@ -398,6 +415,26 @@ class EmbeddinggemmaONNX:
     def embed_documents(self, input: list[str]) -> list[list[float]]:  # noqa: A002
         """Embed a batch of documents (ChromaDB EF protocol)."""
         return self(input)
+
+
+def release_free_memory() -> bool:
+    """Hand freed heap pages back to the OS (Linux with glibc; False elsewhere).
+
+    YusefOS patch (2026-12-23): on Linux, freeing the model leaves part of it in
+    glibc's heap. ``malloc_trim`` returns those pages. True when any was released.
+    """
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        import ctypes
+
+        trim = ctypes.CDLL(None).malloc_trim
+        trim.argtypes = [ctypes.c_size_t]
+        trim.restype = ctypes.c_int
+        return bool(trim(0))
+    except (AttributeError, OSError) as e:  # musl and others have no malloc_trim
+        logger.debug("malloc_trim not available: %s", e)
+        return False
 
 
 def unload_cached_embedders() -> int:

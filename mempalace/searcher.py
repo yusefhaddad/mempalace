@@ -296,6 +296,100 @@ def _scoped_source_filter(source_file: str, parent_drawer_id=None) -> dict:
     return {"source_file": source_file}
 
 
+MAX_HYDRATION_CHARS = 10000
+
+
+def _ordered_source_chunks(drawers_col, full_source: str, parent_drawer_id) -> list:
+    """All ``(chunk_index, text)`` of one source, in reading order; [] on failure."""
+    # Narrow by ``parent_drawer_id`` when present so unrelated
+    # chunked drawers sharing ``source_file`` do not stitch (#1580).
+    try:
+        source_drawers = drawers_col.get(
+            where=_scoped_source_filter(full_source, parent_drawer_id),
+            include=["documents", "metadatas"],
+        )
+    except Exception:
+        logger.debug("Neighbor fetch failed for %s", full_source, exc_info=True)
+        return []
+    indexed = []
+    for idx, (d, m) in enumerate(zip(source_drawers.documents, source_drawers.metadatas)):
+        ci = m.get("chunk_index", idx) if isinstance(m, dict) else idx
+        indexed.append((ci if isinstance(ci, int) else idx, d or ""))
+    indexed.sort(key=lambda p: p[0])
+    return indexed
+
+
+def _keyword_best_position(chunks: list, query: str) -> int:
+    """Position of the chunk sharing most query terms (first one wins ties)."""
+    query_terms = set(_tokenize(query))
+    best_pos, best_score = 0, -1
+    for pos, (_, d) in enumerate(chunks):
+        d_lower = d.lower()
+        score = sum(1 for t in query_terms if t in d_lower)
+        if score > best_score:
+            best_pos, best_score = pos, score
+    return best_pos
+
+
+def _expand_and_fold_hits(scored: list, drawers_col, query: str, n_results: int) -> list:
+    """Pick the first ``n_results`` hits of ``scored`` that show something new.
+
+    YusefOS patch (2026-12-23). A closet-boosted hit is expanded with its
+    immediate neighbors. Before, the expansion was centered on the source's
+    keyword-best chunk, whatever chunk the vector search had matched, so every
+    hit from one source came back with the same text (1 distinct result out of
+    5 on a real palace). Now:
+
+    * the window is centered on the chunk that matched; the keyword-best chunk
+      is only the fallback for drawers without a usable ``chunk_index``;
+    * a hit whose chunk is already shown by a better hit is folded, a neighbor
+      already shown is not repeated, and a hit with identical text is folded too;
+    * the freed places go to the next candidates in ``scored``.
+    """
+    hits: list = []
+    chunks_by_source: dict = {}
+    shown_by_source: dict = {}
+    shown_texts: set = set()
+    for h in scored:
+        if len(hits) >= n_results:
+            break
+        full_source = h.get("_source_file_full") or ""
+        if h["matched_via"] != "drawer" and full_source:
+            key = (full_source, h.get("_parent_drawer_id"))
+            if key not in chunks_by_source:
+                chunks_by_source[key] = _ordered_source_chunks(drawers_col, *key)
+            chunks = chunks_by_source[key]
+            if len(chunks) > 1:
+                shown = shown_by_source.setdefault(key, set())
+                matched = h.get("_chunk_index")
+                center = next((pos for pos, (ci, _) in enumerate(chunks) if ci == matched), None)
+                if center is None:
+                    center = _keyword_best_position(chunks, query)
+                if center in shown:
+                    continue
+                window = [
+                    pos
+                    for pos in range(max(0, center - 1), min(len(chunks), center + 2))
+                    if pos not in shown
+                ]
+                expanded = "\n\n".join(chunks[pos][1] for pos in window)
+                if len(expanded) > MAX_HYDRATION_CHARS:
+                    expanded = (
+                        expanded[:MAX_HYDRATION_CHARS]
+                        + f"\n\n[...truncated. {len(chunks)} total drawers. "
+                        "Use mempalace_get_drawer for full content.]"
+                    )
+                shown.update(window)
+                h["text"] = expanded
+                h["drawer_index"] = center
+                h["total_drawers"] = len(chunks)
+        if h["text"] in shown_texts:
+            continue
+        shown_texts.add(h["text"])
+        hits.append(h)
+    return hits
+
+
 def _expand_with_neighbors(drawers_col, matched_doc: str, matched_meta: dict, radius: int = 1):
     """Expand a matched drawer with its ±radius sibling chunks in the same source file.
 
@@ -1231,65 +1325,7 @@ def search_memories(
         scored.append(entry)
 
     scored.sort(key=lambda h: h["_sort_key"])
-    hits = scored[:n_results]
-
-    # Drawer-grep enrichment: for closet-boosted hits whose source has
-    # multiple drawers, return the keyword-best chunk + its immediate
-    # neighbors instead of just the drawer vector search landed on. The
-    # closet said "this source is relevant"; vector may have picked the
-    # wrong chunk within it; grep picks the right one.
-    MAX_HYDRATION_CHARS = 10000
-    for h in hits:
-        if h["matched_via"] == "drawer":
-            continue
-        full_source = h.get("_source_file_full") or ""
-        if not full_source:
-            continue
-        # Narrow by ``parent_drawer_id`` when present so unrelated
-        # chunked drawers sharing ``source_file`` do not stitch (#1580).
-        try:
-            source_drawers = drawers_col.get(
-                where=_scoped_source_filter(full_source, h.get("_parent_drawer_id")),
-                include=["documents", "metadatas"],
-            )
-        except Exception:
-            logger.debug("Neighbor fetch failed for %s", full_source, exc_info=True)
-            continue
-        docs = source_drawers.documents
-        metas_ = source_drawers.metadatas
-        if len(docs) <= 1:
-            continue
-
-        # Sort by chunk_index so best_idx + neighbors are positional.
-        indexed = []
-        for idx, (d, m) in enumerate(zip(docs, metas_)):
-            ci = m.get("chunk_index", idx) if isinstance(m, dict) else idx
-            if not isinstance(ci, int):
-                ci = idx
-            indexed.append((ci, d))
-        indexed.sort(key=lambda p: p[0])
-        ordered_docs = [d for _, d in indexed]
-
-        query_terms = set(_tokenize(query))
-        best_idx, best_score = 0, -1
-        for idx, d in enumerate(ordered_docs):
-            d_lower = d.lower()
-            s = sum(1 for t in query_terms if t in d_lower)
-            if s > best_score:
-                best_score, best_idx = s, idx
-
-        start = max(0, best_idx - 1)
-        end = min(len(ordered_docs), best_idx + 2)
-        expanded = "\n\n".join(ordered_docs[start:end])
-        if len(expanded) > MAX_HYDRATION_CHARS:
-            expanded = (
-                expanded[:MAX_HYDRATION_CHARS]
-                + f"\n\n[...truncated. {len(ordered_docs)} total drawers. "
-                "Use mempalace_get_drawer for full content.]"
-            )
-        h["text"] = expanded
-        h["drawer_index"] = best_idx
-        h["total_drawers"] = len(ordered_docs)
+    hits = _expand_and_fold_hits(scored, drawers_col, query, n_results)
 
     # Candidate strategy hook: optionally widen the rerank pool's *source*
     # before ranking. Default ("vector") is a no-op; "union" merges top-K

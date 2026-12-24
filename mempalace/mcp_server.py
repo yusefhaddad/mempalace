@@ -76,6 +76,7 @@ from .backends.chroma import (  # noqa: E402
     hnsw_capacity_status,
 )
 from .backends import BackendMismatchError, PalaceRef, detect_backend_for_path  # noqa: E402
+from . import search_log  # noqa: E402
 from .query_sanitizer import sanitize_query  # noqa: E402
 from .searcher import (  # noqa: E402
     _distance_to_similarity,
@@ -1920,6 +1921,7 @@ def tool_search(
     min_similarity: float = None,
     context: str = None,
 ):
+    started = time.monotonic()
     limit = max(1, min(limit, _MAX_RESULTS))
     try:
         wing = _sanitize_optional_name(wing, "wing")
@@ -1983,6 +1985,12 @@ def tool_search(
         }
     if context:
         result["context_received"] = True
+    # YusefOS patch (2026-12-23): local search log, off unless configured.
+    log_id = search_log.record(
+        sanitized["clean_query"], result, wing=wing, room=room, seconds=time.monotonic() - started
+    )
+    if log_id:
+        result["search_log_id"] = log_id
     return result
 
 
@@ -4914,13 +4922,18 @@ _MCP_UNLOAD_MINUTES_ENV = "MEMPALACE_MCP_UNLOAD_MINUTES"
 
 
 def _trim_working_set() -> bool:
-    """Ask Windows to trim this process's working set after an unload.
+    """Give the memory freed by an unload back to the OS.
 
-    No-op (returns False) elsewhere. Uses a private kernel32 handle with
+    Linux: ``malloc_trim`` (YusefOS patch, 2026-12-23). Windows: trim the
+    working set. No-op (returns False) elsewhere. The Windows path uses a private kernel32 handle with
     declared argtypes/restype, so the 64-bit HANDLE and SIZE_T values are not
     truncated and other ctypes users of ``windll.kernel32`` are not affected.
     Returns True when Windows accepted the request; logs GetLastError if not.
     """
+    if sys.platform.startswith("linux"):
+        from .embedding import release_free_memory
+
+        return release_free_memory()
     if sys.platform != "win32":
         return False
     try:

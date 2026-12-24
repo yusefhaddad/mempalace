@@ -37,6 +37,13 @@ _strip_leaked_pythonpath_from_sys_path()
 
 from .version import __version__  # noqa: E402
 
+# YusefOS patch (2026-12-23): ONNX Runtime 1.29+ Linux/macOS wheels upload usage
+# telemetry (reported upstream in MemPalace 3.13.0, #3138). The lockfile pins
+# 1.24.4, but keep it off in case a reinstall brings a newer one. Must be set
+# before onnxruntime is imported. ``setdefault``: an explicit export wins.
+os.environ.setdefault("ORT_DISABLE_TELEMETRY", "1")
+os.environ.setdefault("ANONYMIZED_TELEMETRY", "False")
+
 # chromadb telemetry: posthog capture() was broken in 0.6.x causing noisy stderr
 # warnings ("capture() takes 1 positional argument but 3 were given"). In 1.x the
 # posthog client is a no-op stub, so this is now harmless — kept as a guard in
