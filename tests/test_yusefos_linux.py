@@ -156,3 +156,32 @@ def test_missing_chunk_index_falls_back_to_keywords():
     chunks = [*CHUNKS[:7], "aquí está la aeroponia", *CHUNKS[8:]]
     hits, _ = _fold([_hit("a.md", None)], 5, {"a.md": chunks}, query="aeroponia")
     assert hits[0]["drawer_index"] == 7
+
+
+# --- NUL characters ---------------------------------------------------------
+
+
+@pytest.mark.parametrize("write", ["add", "upsert", "update"])
+def test_nul_does_not_damage_the_word_index(tmp_path, write):
+    import sqlite3
+
+    from mempalace.backends.chroma import ChromaBackend
+
+    path = str(tmp_path / "palace")
+    col = ChromaBackend().get_collection(path, "mempalace_drawers", create=True)
+    row = {"ids": ["d1"], "embeddings": [[0.1] * 384], "metadatas": [{"wing": "w"}]}
+    if write == "update":
+        col.add(documents=["texto limpio"], **row)
+    getattr(col, write)(documents=["antes del nulo \x00 después aeroponia"], **row)
+
+    assert col.get(ids=["d1"]).documents == ["antes del nulo \ufffd después aeroponia"]
+    conn = sqlite3.connect(os.path.join(path, "chroma.sqlite3"))
+    try:
+        found = conn.execute(
+            "SELECT count(*) FROM embedding_fulltext_search "
+            "WHERE embedding_fulltext_search MATCH 'aeroponia'"
+        ).fetchone()[0]
+        assert found == 1
+        assert conn.execute("PRAGMA quick_check").fetchall() == [("ok",)]
+    finally:
+        conn.close()

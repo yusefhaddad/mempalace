@@ -1389,6 +1389,12 @@ class ChromaCollection(BaseCollection):
         directly. Sanitising here makes the chokepoint catch-all complete: the
         sibling :meth:`_sanitize_metadatas_for_chromadb` already guarantees this
         for metadata one method over; documents get the same guarantee.
+
+        YusefOS patch (2026-12-24): NUL characters are replaced too. Chroma
+        stores the full text but its FTS5 index stops at the first NUL, so the
+        words after it are not searchable and ``PRAGMA quick_check`` reports
+        "malformed inverted index", which fails every later mine. U+FFFD, as
+        for surrogates: it keeps the length and shows something was there.
         """
         if documents is None:
             return None
@@ -1398,9 +1404,12 @@ class ChromaCollection(BaseCollection):
         # not an iterable of characters. Handle it explicitly so we don't split
         # it into per-character documents — that would be exactly the kind of
         # silent corruption this method exists to prevent.
+        def clean(d: str) -> str:
+            return strip_lone_surrogates(d).replace("\x00", "\ufffd")
+
         if isinstance(documents, str):
-            return strip_lone_surrogates(documents)
-        return [strip_lone_surrogates(d) if isinstance(d, str) else d for d in documents]
+            return clean(documents)
+        return [clean(d) if isinstance(d, str) else d for d in documents]
 
     def add(self, *, documents, ids, metadatas=None, embeddings=None):
         kwargs: dict[str, Any] = {
